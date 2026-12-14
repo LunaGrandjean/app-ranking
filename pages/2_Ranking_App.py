@@ -66,7 +66,10 @@ def default_age_category(category):
 
 
 def extract_sheet_long(raw: pd.DataFrame, sheet_name: str) -> pd.DataFrame:
-    raw = raw.copy()
+    result_columns = [
+        "Athlete", "Category", "Age Category", "Competition",
+        "Date", "Score", "Rank", "Sheet",
+    ]
 
     header_row = None
     cat_col = None
@@ -81,27 +84,10 @@ def extract_sheet_long(raw: pd.DataFrame, sheet_name: str) -> pd.DataFrame:
             break
 
     if header_row is None:
-        return pd.DataFrame(columns=[
-            "Athlete", "Category", "Age Category", "Competition",
-            "Date", "Score", "Rank", "Sheet"
-        ])
+        return pd.DataFrame(columns=result_columns)
 
     athlete_start_row = header_row + 1
     comp_row = max(0, header_row - 2)
-
-    score_cols = []
-    for c in range(raw.shape[1]):
-        if squish(raw.iat[header_row, c]).lower() == "score":
-            score_cols.append(c)
-
-    if not score_cols:
-        return pd.DataFrame(columns=[
-            "Athlete", "Category", "Age Category", "Competition",
-            "Date", "Score", "Rank", "Sheet"
-        ])
-
-    first_comp_col = score_cols[0]
-    step = (score_cols[1] - score_cols[0]) if len(score_cols) >= 2 else 3
 
     athletes = raw.iloc[athlete_start_row:, name_col].apply(squish).replace({"": np.nan})
     categories = raw.iloc[athlete_start_row:, cat_col].apply(squish).replace({"": np.nan})
@@ -116,16 +102,32 @@ def extract_sheet_long(raw: pd.DataFrame, sheet_name: str) -> pd.DataFrame:
         age_categories = categories.apply(default_age_category)
 
     parts = []
-    for col in range(first_comp_col, raw.shape[1] - 1, step):
-        comp_name = squish(raw.iat[comp_row, col])
-        if comp_name == "":
+    rank_col = None
+    for col in range(name_col + 1, raw.shape[1] - 1):
+        if col == rank_col:
             continue
 
-        comp_date_raw = raw.iat[comp_row, col + 1] if col + 1 < raw.shape[1] else pd.NaT
-        comp_date = excel_date_to_date(comp_date_raw)
+        comp_label = raw.iat[comp_row, col]
+        comp_name = squish(comp_label) if isinstance(comp_label, str) else ""
+        if not comp_name:
+            continue
 
+        # Some competitions have blank Score/Final headers, and their blocks are not evenly spaced.
+        score_header = squish(raw.iat[header_row, col]).lower()
+        next_header = squish(raw.iat[header_row, col + 1]).lower()
+        comp_date_raw = raw.iat[comp_row, col + 1]
+        if score_header != "score" and (
+            score_header or next_header not in ("", "final", "rank")
+        ):
+            continue
+
+        comp_date = excel_date_to_date(comp_date_raw)
+        if not score_header and pd.isna(comp_date) and squish(comp_date_raw):
+            continue
+
+        rank_col = col + 1
         score = pd.to_numeric(raw.iloc[athlete_start_row:, col], errors="coerce")
-        rank = pd.to_numeric(raw.iloc[athlete_start_row:, col + 1], errors="coerce")
+        rank = pd.to_numeric(raw.iloc[athlete_start_row:, rank_col], errors="coerce")
 
         df_part = pd.DataFrame({
             "Athlete": athletes,
@@ -140,33 +142,23 @@ def extract_sheet_long(raw: pd.DataFrame, sheet_name: str) -> pd.DataFrame:
 
         df_part = df_part[df_part["Athlete"].notna()]
         df_part = df_part[~(df_part["Score"].isna() & df_part["Rank"].isna())]
-        parts.append(df_part)
+        if not df_part.empty:
+            parts.append(df_part)
 
     if not parts:
-        return pd.DataFrame(columns=[
-            "Athlete", "Category", "Age Category", "Competition",
-            "Date", "Score", "Rank", "Sheet"
-        ])
+        return pd.DataFrame(columns=result_columns)
 
     return pd.concat(parts, ignore_index=True)
 
 
 def extract_workbook(file_bytes: bytes) -> pd.DataFrame:
-    xf = pd.ExcelFile(io.BytesIO(file_bytes), engine=EXCEL_ENGINE)
-
     dfs = []
-    for sheet in xf.sheet_names:
-        try:
-            raw = pd.read_excel(
-                io.BytesIO(file_bytes),
-                sheet_name=sheet,
-                header=None,
-                engine=EXCEL_ENGINE,
-                dtype=object,
-            )
-            dfs.append(extract_sheet_long(raw, sheet))
-        except Exception:
-            pass
+    with pd.ExcelFile(io.BytesIO(file_bytes), engine=EXCEL_ENGINE) as xf:
+        for sheet in xf.sheet_names:
+            raw = xf.parse(sheet, header=None, dtype=object)
+            results = extract_sheet_long(raw, sheet)
+            if not results.empty:
+                dfs.append(results)
 
     if not dfs:
         return pd.DataFrame(columns=[
@@ -306,12 +298,12 @@ def derive_sex_distance(df: pd.DataFrame) -> pd.DataFrame:
     return df
 
 
-def scale_key(distance: str, sexe: str, category: str) -> str:
+def scale_key(distance: str, sexe: str, category: str, age_category=None) -> str:
     if pd.isna(distance) or pd.isna(sexe):
         return None
 
     cat = str(category).strip().upper()
-    is_junior = cat.startswith("J")
+    is_junior = cat.startswith("J") or default_age_category(age_category) in ("U16", "U18", "U21")
     women = str(sexe).upper() == "F"
 
     if distance == "50m":
@@ -571,21 +563,26 @@ if run:
     fp = round_existing_columns(fp, ["Rank", "FinalPoints"], 1)
 
     df = extract_workbook(data_file.getvalue())
-    df = df[df["Score"].fillna(0) > 0].copy()
-    df = df[df["Score"].notna()].copy()
+    df = df[df["Score"].gt(0)].copy()
     df = derive_sex_distance(df)
+    df = df[df["Distance"].notna()].copy()
     df = add_comp_coeff(df, coeff_df)
     df = fix_names(df)
 
     if athletes_to_remove:
         df = df[~df["Athlete"].isin(athletes_to_remove)].copy()
 
-    df["Age Category"] = df["Age Category"].fillna(df["Category"].apply(default_age_category))
+    if df.empty:
+        st.error("Aucun score 10 m ou 50 m à classer avec ce fichier et ces exclusions.")
+        st.stop()
 
     df = add_date_coeff(df, date_ref_input, full_weight_months)
 
     df["ScaleKey_S"] = df.apply(lambda r: scale_key(r["Distance"], r["Sexe"], "S"), axis=1)
-    df["ScaleKey_J"] = df.apply(lambda r: scale_key(r["Distance"], r["Sexe"], r["Category"]), axis=1)
+    df["ScaleKey_J"] = df.apply(
+        lambda r: scale_key(r["Distance"], r["Sexe"], r["Category"], r["Age Category"]),
+        axis=1,
+    )
 
     df["Perf_S"] = df.apply(lambda r: score_to_points(r["Score"], scale_df_c, r["ScaleKey_S"]), axis=1)
     df["Perf_J"] = df.apply(lambda r: score_to_points(r["Score"], scale_df_c, r["ScaleKey_J"]), axis=1)
@@ -595,8 +592,6 @@ if run:
     df["Total_Score_S"] = df["Perf_S"] + df["Finale_score"].fillna(0)
     df["%J"] = (df["Total_Score_J"] / DENOM) * 100.0
     df["%S"] = (df["Total_Score_S"] / DENOM) * 100.0
-
-    df = df[df["Distance"].notna()].copy()
 
     final_tbl = make_final_table(df, date_ref_input)
 
@@ -610,6 +605,16 @@ if st.session_state["final_tbl"] is not None:
     final_tbl = st.session_state["final_tbl"]
     scale_df_used = st.session_state["scale_df_used"]
     fp_used = st.session_state["fp_df_used"]
+
+    undated = df.loc[df["Date"].isna(), ["Competition", "Sheet"]].drop_duplicates()
+    if not undated.empty:
+        labels = ", ".join(
+            f"{competition} ({sheet})" for competition, sheet in undated.itertuples(index=False)
+        )
+        st.warning(
+            f"Compétitions sans date dans le classeur : {labels}. "
+            "Leurs scores figurent dans les données importées et sont exclus des calculs du classement."
+        )
 
     tab1, tab2 = st.tabs(["Données clean (long)", "Tableau final"])
 
